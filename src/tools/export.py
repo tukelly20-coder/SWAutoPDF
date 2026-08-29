@@ -7,8 +7,12 @@ import logging
 import os
 import shutil
 import tempfile
+import time
 from datetime import datetime
+from pathlib import Path
 
+import pythoncom
+import win32com.client
 from mcp.server.fastmcp import FastMCP
 
 import config
@@ -51,6 +55,107 @@ def validate_views(views: list[str]) -> tuple[list[str], list[str]]:
 SW_SAVE_AS_CURRENT_VERSION = 0
 SW_SAVE_WITH_REFERENCES_NO = 0
 SW_SAVE_AS_OPTIONS_SILENT = 1
+PDF_PRINTER_NAME = "Microsoft Print to PDF"
+
+
+def _save_as_with_byref_errors(extension, output_path: str, version: int, options: int) -> None:
+    """Call SaveAs variants with COM byref error/warning slots."""
+    errors = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+    warnings = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+
+    try:
+        extension.SaveAs3(output_path, version, options, None, None, errors, warnings)
+        return
+    except TypeError:
+        pass
+
+    try:
+        extension.SaveAs2(output_path, version, options, None, "", False, errors, warnings)
+        return
+    except TypeError:
+        pass
+
+    extension.SaveAs(output_path, version, options, None, errors, warnings)
+
+
+def _prop(obj, name):
+    value = getattr(obj, name)
+    if hasattr(value, "_oleobj_"):
+        return value
+    return value() if callable(value) else value
+
+
+def _get_current_sheet_index(drawing) -> int:
+    try:
+        current_sheet = _prop(drawing, "GetCurrentSheet")
+        current_name = _prop(current_sheet, "GetName")
+        sheet_names = _prop(drawing, "GetSheetNames")
+        for index, name in enumerate(sheet_names, start=1):
+            if str(name) == str(current_name):
+                return index
+    except Exception:
+        pass
+    return 1
+
+
+def _print_page_range(current_page: int):
+    values = [current_page, current_page]
+    return win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_I4, values)
+
+
+def _print_drawing_as_pdf(drawing, pdf_path: str) -> None:
+    if Path(pdf_path).suffix.lower() != ".pdf":
+        raise SWError(f"PDF 輸出路徑不正確: {pdf_path}")
+
+    old_printer = ""
+    try:
+        try:
+            extension = drawing.Extension
+            print_spec = _prop(extension, "GetPrintSpecification")
+            if print_spec is None:
+                raise SWError("無法取得 SolidWorks 列印設定")
+        except Exception as exc:
+            raise SWError(f"取得列印設定失敗: {exc}") from exc
+
+        try:
+            old_printer = drawing.Printer
+        except Exception:
+            old_printer = ""
+
+        try:
+            drawing.Printer = PDF_PRINTER_NAME
+        except Exception as exc:
+            raise SWError(f"設定 PDF 印表機失敗: {exc}") from exc
+
+        current_page = _get_current_sheet_index(drawing)
+        try:
+            print_spec.PrintToFile = True
+            print_spec.PrintFile = pdf_path
+            print_spec.PrintRange = _print_page_range(current_page)
+            print_spec.NumberOfCopies = 1
+            print_spec.Collate = True
+        except Exception as exc:
+            raise SWError(f"設定列印輸出參數失敗: {exc}") from exc
+
+        try:
+            ok = extension.PrintOut4(PDF_PRINTER_NAME, pdf_path, print_spec)
+        except Exception as exc:
+            raise SWError(f"呼叫 PrintOut4 失敗: {exc}") from exc
+        if ok is False:
+            raise SWError("SolidWorks PrintOut4 回傳 False")
+
+        started = time.monotonic()
+        while not os.path.exists(pdf_path) and time.monotonic() - started < 10:
+            time.sleep(0.2)
+
+        if not os.path.exists(pdf_path):
+            raise SWError(f"已送出 PDF 列印但找不到輸出檔: {pdf_path}")
+    finally:
+        if old_printer:
+            try:
+                drawing.Printer = old_printer
+            except Exception:
+                pass
 
 
 def register_tools(mcp: FastMCP, sw: SWConnection) -> None:
@@ -302,12 +407,17 @@ def _save_as_pdf(output_path: str | None) -> dict:
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-    extension = doc.Extension
-    extension.SaveAs3(
-        output_path,
-        0,
-        0,
-    )
+    try:
+        extension = doc.Extension
+        _save_as_with_byref_errors(
+            extension,
+            output_path,
+            SW_SAVE_AS_CURRENT_VERSION,
+            SW_SAVE_AS_OPTIONS_SILENT,
+        )
+    except Exception as exc:
+        logger.warning("SaveAs PDF failed, fallback to PrintOut4: %s", exc)
+        _print_drawing_as_pdf(doc, output_path)
 
     if not os.path.exists(output_path):
         raise SWError(f"PDF 輸出失敗: {output_path}")
@@ -324,12 +434,41 @@ def _save_drawing(file_path: str | None) -> dict:
     doc = sw_conn.get_active_doc()
 
     if file_path:
+        if Path(file_path).suffix.lower() != ".slddrw":
+            raise SWError(f"Drawing 儲存路徑不正確: {file_path}")
+
         extension = doc.Extension
-        extension.SaveAs3(
-            file_path,
-            SW_SAVE_AS_CURRENT_VERSION,
-            SW_SAVE_WITH_REFERENCES_NO,
-        )
+        errors = 0
+        warnings = 0
+        attempts = [
+            lambda: _save_as_with_byref_errors(
+                extension,
+                file_path,
+                SW_SAVE_AS_CURRENT_VERSION,
+                SW_SAVE_AS_OPTIONS_SILENT,
+            ),
+            lambda: extension.SaveAs3(file_path, 0, 1, None, None, errors, warnings),
+            lambda: extension.SaveAs2(file_path, 0, 1, None, "", False, errors, warnings),
+            lambda: extension.SaveAs(file_path, 0, 1, None, errors, warnings),
+            lambda: doc.SaveAs3(file_path, 0, 1),
+            lambda: doc.SaveAs2(file_path, 0, True, False),
+            lambda: doc.SaveAs(file_path),
+        ]
+
+        last_error = None
+        for attempt in attempts:
+            try:
+                result = attempt()
+                if result is False:
+                    last_error = "SolidWorks returned False"
+                    continue
+                if os.path.exists(file_path):
+                    break
+            except Exception as exc:
+                last_error = exc
+        else:
+            raise SWError(f"Drawing 儲存失敗: {file_path}: {last_error}")
+
         saved_path = file_path
     else:
         doc.Save3(

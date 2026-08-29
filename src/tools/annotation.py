@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import time
 
 from mcp.server.fastmcp import FastMCP
 
@@ -343,6 +344,25 @@ def _transform_point_with_array(point: tuple, transform):
         data = transform.ArrayData
         if callable(data):
             data = data()
+        return _transform_point_with_array_data(point, data)
+    except Exception:
+        return None
+
+
+def _transform_array_data(transform) -> tuple[float, ...] | None:
+    try:
+        data = transform.ArrayData
+        if callable(data):
+            data = data()
+        if data is None or len(data) < 13:
+            return None
+        return tuple(float(value) for value in data)
+    except Exception:
+        return None
+
+
+def _transform_point_with_array_data(point: tuple, data) -> tuple[float, float, float] | None:
+    try:
         if data is None or len(data) < 13:
             return None
         x, y, z = point
@@ -359,14 +379,21 @@ def _transform_point_with_array(point: tuple, transform):
 def _to_view_point(point: tuple | None, transform):
     if point is None or transform is None:
         return point
-    transformed = _transform_point_with_math_utility(point, transform)
+    transformed = _transform_point_with_array(point, transform)
     if transformed is not None:
         return transformed
-    transformed = _transform_point_with_array(point, transform)
+    transformed = _transform_point_with_math_utility(point, transform)
     return transformed if transformed is not None else point
 
 
-def _classify_edges(edges, view_obj=None) -> dict:
+def _to_view_point_fast(point: tuple | None, transform_data):
+    if point is None:
+        return point
+    transformed = _transform_point_with_array_data(point, transform_data)
+    return transformed if transformed is not None else point
+
+
+def _classify_edges(edges, view_obj=None, include_curves: bool = True) -> dict:
     """分類邊線為水平線、垂直線、完整圓、圓弧、其他。
 
     回傳 {
@@ -383,6 +410,7 @@ def _classify_edges(edges, view_obj=None) -> dict:
     arcs = []
     other = 0
     view_transform = _get_view_transform(view_obj)
+    transform_data = _transform_array_data(view_transform) if view_transform is not None else None
 
     for edge in edges:
         try:
@@ -428,8 +456,8 @@ def _classify_edges(edges, view_obj=None) -> dict:
             except Exception:
                 pass
 
-            start = _to_view_point(start, view_transform)
-            end = _to_view_point(end, view_transform)
+            start = _to_view_point_fast(start, transform_data)
+            end = _to_view_point_fast(end, transform_data)
             if start is not None and end is not None:
                 dx = end[0] - start[0]
                 dy = end[1] - start[1]
@@ -449,7 +477,7 @@ def _classify_edges(edges, view_obj=None) -> dict:
             else:
                 other += 1
 
-        elif is_circle:
+        elif is_circle and include_curves:
             # 判斷完整圓 vs 圓弧
             try:
                 sv = edge.GetStartVertex  # 屬性
@@ -463,7 +491,7 @@ def _classify_edges(edges, view_obj=None) -> dict:
                 # 完整圓
                 try:
                     cp = curve.CircleParams  # 屬性: (cx,cy,cz, ax,ay,az, radius)
-                    center = _to_view_point((cp[0], cp[1], cp[2]), view_transform)
+                    center = _to_view_point_fast((cp[0], cp[1], cp[2]), transform_data)
                     radius = cp[6]
                     circles.append((edge, center, radius))
                 except Exception:
@@ -471,7 +499,7 @@ def _classify_edges(edges, view_obj=None) -> dict:
             else:
                 try:
                     cp = curve.CircleParams
-                    center = _to_view_point((cp[0], cp[1], cp[2]), view_transform)
+                    center = _to_view_point_fast((cp[0], cp[1], cp[2]), transform_data)
                     radius = cp[6]
                     start = end = None
                     try:
@@ -489,8 +517,8 @@ def _classify_edges(edges, view_obj=None) -> dict:
                         edge,
                         center,
                         radius,
-                        _to_view_point(start, view_transform),
-                        _to_view_point(end, view_transform),
+                        _to_view_point_fast(start, transform_data),
+                        _to_view_point_fast(end, transform_data),
                     ))
                 except Exception:
                     other += 1
@@ -654,25 +682,26 @@ def _dedupe_circles(
 
 
 def _dedupe_circle_instances(circles: list[tuple]) -> list[tuple]:
-    """Keep one circle per visible center/radius, preserving distinct holes."""
+    """Keep one representative circle per visible center for hole locations."""
     result = []
     for circle in circles:
         _edge, center, radius = circle
         if center is None:
             continue
-        duplicate = False
-        for _kept_edge, kept_center, kept_radius in result:
+        duplicate_index = None
+        for index, (_kept_edge, kept_center, kept_radius) in enumerate(result):
             if kept_center is None:
                 continue
             if (
                 abs(center[0] - kept_center[0]) <= _CENTER_TOL
                 and abs(center[1] - kept_center[1]) <= _CENTER_TOL
-                and abs(radius - kept_radius) <= _RADIUS_TOL
             ):
-                duplicate = True
+                duplicate_index = index
                 break
-        if not duplicate:
+        if duplicate_index is None:
             result.append(circle)
+        elif radius > result[duplicate_index][2]:
+            result[duplicate_index] = circle
     return result
 
 
@@ -1572,12 +1601,22 @@ def _add_angle_dimension(
 
 DIM_OFFSET_BASE = 0.015   # 15mm
 DIM_OFFSET_STACK = 0.010  # 10mm
+CIRCLE_DIM_Y_STACK = 0.012  # 12mm
+CIRCLE_DIM_X_STACK = 0.012  # 12mm
 
 # swSmartDimensionDirection_e
 SW_DIM_DOWN = 0
 SW_DIM_UP = 1
 SW_DIM_RIGHT = 2
 SW_DIM_LEFT = 3
+
+
+def _stagger_level(index: int) -> int:
+    """Return 0, 1, -1, 2, -2... for readable stacked labels."""
+    if index == 0:
+        return 0
+    value = (index + 1) // 2
+    return value if index % 2 else -value
 
 
 def _auto_add_ref_dims(
@@ -1589,6 +1628,55 @@ def _auto_add_ref_dims(
         return _auto_add_ref_dims_inner(view_name, phase, offset_mm)
     except Exception as e:
         return {"status": "error", "error": str(e), "error_type": type(e).__name__}
+
+
+def _disp_dim_text_parts(disp_dim) -> list[str]:
+    texts = []
+    for part in range(6):
+        try:
+            text = disp_dim.GetText(part)
+            if text:
+                texts.append(str(text))
+        except Exception:
+            pass
+    return texts
+
+
+def _disp_dim_has_degree_text(disp_dim) -> bool:
+    joined = " ".join(_disp_dim_text_parts(disp_dim)).lower()
+    return "°" in joined or "deg" in joined
+
+
+def _delete_display_dimension(drawing, disp_dim) -> bool:
+    for selector in (
+        lambda: disp_dim.Select3(False, None),
+        lambda: disp_dim.Select2(False, 0),
+        lambda: disp_dim.Select(False),
+    ):
+        try:
+            drawing.ClearSelection2(True)
+        except Exception:
+            pass
+        try:
+            if selector() is not False:
+                drawing.EditDelete()
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _reject_angular_dimension(drawing, disp_dim, diag: dict) -> bool:
+    if disp_dim is None:
+        return False
+    if not _disp_dim_has_degree_text(disp_dim):
+        return False
+    diag["ok"] = False
+    diag["rejected"] = True
+    diag["reason"] = "SolidWorks created angular dimension instead of linear/radial"
+    diag["dimension_text"] = _disp_dim_text_parts(disp_dim)
+    diag["deleted"] = _delete_display_dimension(drawing, disp_dim)
+    return True
 
 
 def _auto_add_ref_dims_inner(
@@ -1618,8 +1706,8 @@ def _auto_add_ref_dims_inner(
         if not views:
             return {"status": "error", "step": step, "error": "no views"}
 
-        do_bbox = phase in ("bbox", "bbox_horizontal", "bbox_vertical", "all")
-        do_circles = phase in ("circles", "all")
+        do_bbox = phase in ("bbox", "bbox_horizontal", "bbox_vertical", "all", "safe")
+        do_circles = phase in ("circles", "all", "safe")
         do_hole_locations = phase in ("hole_locations", "holes")
         total_dims = 0
         details = []
@@ -1629,17 +1717,29 @@ def _auto_add_ref_dims_inner(
             drawing.ActivateView(vname)
 
             step = f"get_edges_{vi}"
+            step_started = time.perf_counter()
             edges = _get_view_edges(view_obj)
+            get_edges_seconds = time.perf_counter() - step_started
             if not edges:
                 details.append({"view": vname, "error": "無可見邊線"})
                 continue
 
             step = f"classify_{vi}"
-            classified = _classify_edges(edges, view_obj)
+            step_started = time.perf_counter()
+            classified = _classify_edges(
+                edges,
+                view_obj,
+                include_curves=(do_circles or do_hole_locations),
+            )
+            classify_seconds = time.perf_counter() - step_started
 
             step = f"build_detail_{vi}"
             view_detail = {
                 "view": vname,
+                "timing": {
+                    "get_edges_seconds": round(get_edges_seconds, 2),
+                    "classify_seconds": round(classify_seconds, 2),
+                },
                 "edges_found": {
                     "lines_h": len(classified["horizontal"]),
                     "lines_v": len(classified["vertical"]),
@@ -1651,7 +1751,7 @@ def _auto_add_ref_dims_inner(
             }
 
             step = f"find_slots_{vi}"
-            slots = _find_slots(classified)
+            slots = _find_slots(classified) if do_hole_locations else []
             view_detail["slots_detected"] = len(slots)
 
             # GetOutline 共用（bbox、circles、hole locations 都需要）
@@ -1669,17 +1769,28 @@ def _auto_add_ref_dims_inner(
 
             if do_bbox:
                 step = f"find_bounding_{vi}"
+                step_started = time.perf_counter()
                 bounding = _find_bounding_edges(classified)
 
                 step = f"add_dims_{vi}"
                 bbox_dims = _add_bbox_dims(
-                    drawing, view_obj, bounding, outline, offset, phase,
+                    drawing,
+                    view_obj,
+                    bounding,
+                    outline,
+                    offset,
+                    "bbox" if phase == "safe" else phase,
+                )
+                view_detail["timing"]["bbox_seconds"] = round(
+                    time.perf_counter() - step_started,
+                    2,
                 )
                 view_detail["dims_added"].extend(bbox_dims)
                 total_dims += sum(1 for d in bbox_dims if d.get("ok"))
 
             if do_circles:
                 step = f"dedupe_circles_{vi}"
+                step_started = time.perf_counter()
                 deduped = _dedupe_circles(classified["circles"])
                 view_detail["circles_before_dedup"] = len(classified["circles"])
                 view_detail["circles_after_dedup"] = len(deduped)
@@ -1691,6 +1802,10 @@ def _auto_add_ref_dims_inner(
                     )
                     view_detail["dims_added"].extend(circle_dims)
                     total_dims += sum(1 for d in circle_dims if d.get("ok"))
+                view_detail["timing"]["circles_seconds"] = round(
+                    time.perf_counter() - step_started,
+                    2,
+                )
 
                 if slots:
                     view_detail["slot_size_warning"] = (
@@ -1840,6 +1955,8 @@ def _add_bbox_dims(
             diag["add_dim_errors"] = add_dim_errors
 
         if disp_dim is not None:
+            if _reject_angular_dimension(drawing, disp_dim, diag):
+                return diag
             # 設定尺寸顯示為 mm、2 位小數
             try:
                 # SetUnits2(UseDoc, UType, FractBase, FractDenom, RoundToFrac, DecRound)
@@ -2010,6 +2127,8 @@ def _try_add_pair_dimension(
         diag["add_dim_errors"] = add_dim_errors
 
     if disp_dim is not None:
+        if _reject_angular_dimension(drawing, disp_dim, diag):
+            return diag
         _set_display_dimension_mm(disp_dim, diag)
         diag["ok"] = True
     else:
@@ -2121,9 +2240,25 @@ def _add_circle_dims(
         dims.append({"warning": f"swInputDimValOnCreate: {e}"})
 
     x_max = outline[2]
-    y_mid = (outline[1] + outline[3]) / 2
+    y_min = outline[1]
+    y_max = outline[3]
+    y_mid = (y_min + y_max) / 2
+    y_low_limit = y_min - offset
+    y_high_limit = y_max + offset
+    ordered_circles = sorted(
+        circles,
+        key=lambda item: (
+            round(item[1][1] if item[1] is not None else y_mid, 4),
+            round(item[1][0] if item[1] is not None else 0.0, 4),
+            item[2],
+        ),
+    )
 
-    for i, (edge, (_cx, _cy, _cz), radius) in enumerate(circles):
+    for i, (edge, center, radius) in enumerate(ordered_circles):
+        if center is None:
+            cx, cy = x_max, y_mid
+        else:
+            cx, cy, _cz = center
         diag = {
             "type": "diameter",
             "value_mm": round(radius * 2 * 1000, 3),
@@ -2148,10 +2283,17 @@ def _add_circle_dims(
             dims.append(diag)
             continue
 
-        # 文字位置：視圖右側堆疊
-        stack_idx = i
-        dim_x = x_max + offset + stack_idx * DIM_OFFSET_STACK
-        dim_y = y_mid
+        # 文字位置：右側 so le. Với nhiều vòng đồng tâm, dùng pattern
+        # 0, +1, -1, +2, -2... để nhãn Ø không chồng thành một hàng.
+        stack_level = _stagger_level(i)
+        dim_x = max(x_max + offset, cx + radius + offset) + (abs(stack_level) % 2) * CIRCLE_DIM_X_STACK
+        dim_y = cy + stack_level * CIRCLE_DIM_Y_STACK
+        dim_y = min(max(dim_y, y_low_limit), y_high_limit)
+        diag["stack_level"] = stack_level
+        diag["text_position"] = {
+            "x": round(dim_x * _M_TO_MM, 3),
+            "y": round(dim_y * _M_TO_MM, 3),
+        }
 
         # 嘗試 AddDimension（圓形選取應自動建直徑尺寸）
         disp_dim = None
@@ -2178,6 +2320,9 @@ def _add_circle_dims(
             diag["add_dim_errors"] = add_dim_errors
 
         if disp_dim is not None:
+            if _reject_angular_dimension(drawing, disp_dim, diag):
+                dims.append(diag)
+                continue
             try:
                 disp_dim.SetUnits2(
                     False, SW_UNIT_MM, SW_FRACTION_DECIMAL, 0, False, 0,
@@ -2317,6 +2462,8 @@ def _add_hole_location_dims(
             diag["add_dim_errors"] = add_dim_errors
 
         if disp_dim is not None:
+            if _reject_angular_dimension(drawing, disp_dim, diag):
+                return diag
             try:
                 disp_dim.SetUnits2(
                     False, SW_UNIT_MM, SW_FRACTION_DECIMAL, 0, False, 0,
@@ -2342,13 +2489,13 @@ def _add_hole_location_dims(
     horizontal_stack = 1
     if v_left is not None:
         left_x = _line_axis_coord(v_left, 0)
-        for row in circles_by_y:
-            row = sorted(row, key=lambda item: item[1][0])
-            if not row:
+        for column in circles_by_x:
+            column = sorted(column, key=lambda item: item[1][1])
+            if not column:
                 continue
-            edge, center, _radius = row[0]
+            edge, center, _radius = column[len(column) // 2]
             dim_x = (left_x + center[0]) / 2
-            dim_y = outline[1] - offset - horizontal_stack * DIM_OFFSET_STACK
+            dim_y = outline[3] + offset + horizontal_stack * DIM_OFFSET_STACK
             dims.append(_add_dim(
                 "hole_x_from_left",
                 edge,
@@ -2361,26 +2508,23 @@ def _add_hole_location_dims(
             horizontal_stack += 1
 
     vertical_stack = 1
-    vertical_ref = h_top if h_top is not None else h_bottom
-    vertical_ref_label = "top" if h_top is not None else "bottom"
-    vertical_ref_direction = SW_DIM_LEFT
-    if vertical_ref is not None:
-        ref_y = _line_axis_coord(vertical_ref, 1)
-        for row in circles_by_y:
-            row = sorted(row, key=lambda item: item[1][0])
-            if not row:
+    if h_top is not None:
+        top_y = _line_axis_coord(h_top, 1)
+        for column in circles_by_x:
+            column = sorted(column, key=lambda item: item[1][1], reverse=True)
+            if not column:
                 continue
-            edge, center, _radius = row[0]
+            edge, center, _radius = column[0]
             dim_x = outline[0] - offset - vertical_stack * DIM_OFFSET_STACK
-            dim_y = (ref_y + center[1]) / 2
+            dim_y = (top_y + center[1]) / 2
             dims.append(_add_dim(
-                f"hole_y_from_{vertical_ref_label}",
+                "hole_y_from_top",
                 edge,
-                vertical_ref[0],
+                h_top[0],
                 dim_x,
                 dim_y,
-                vertical_ref_direction,
-                abs(center[1] - ref_y) * 1000.0,
+                SW_DIM_LEFT,
+                abs(top_y - center[1]) * 1000.0,
             ))
             vertical_stack += 1
 
